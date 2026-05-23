@@ -1,0 +1,19 @@
+# PlatformIO Build-Artefakte
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# VS Code (persönliche Einstellungen nicht teilen)
+.vscode/
+
+# Geheime Zugangsdaten – NIEMALS in Git!
+src/SecretZugang.h
+
+# Arduino IDE Reste
+*.bin
+*.elf
+*.map
+
+# OS-Dateien
+.DS_Store
+Thumbs.db
