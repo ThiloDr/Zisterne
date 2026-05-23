@@ -8,7 +8,7 @@
 // 5) WLAN-Reconnect auf Variante A: kein ESP.restart() bei WLAN-Verlust,
 //    stattdessen reconnect mit Backoff, niemals während Pumpenlauf
 
-const char* SwVersion = "v84-" __DATE__ " " __TIME__;
+const char* SwVersion = "v85-" __DATE__ " " __TIME__;
 
 #define OTA 1
 #define MQTT 1
@@ -441,12 +441,10 @@ void serialDatenSenden() {
 void onMqttConnect(bool sessionPresent) {
   Serial.println("==> MQTT erfolgreich verbunden!");
   mqtt_flag_connected = 1;
-  rtcTraceAdd(RTC_W_ONMQTTCONNECT_IN);
 
   char topic[64];
   snprintf(topic, sizeof(topic), "%s/Freigabe", espmqttname);
   asyncClient.subscribe(topic, 0);
-  rtcTraceAdd(RTC_W_ONMQTTCONNECT_SUBDONE);
 
   char topic2[64];
   snprintf(topic2, sizeof(topic2), "%s/diag/sw", espmqttname);
@@ -662,23 +660,26 @@ int32_t getDistance(int16_t triggerPin, int16_t echoPin) {
 }
 
 int32_t calculateVolume(int32_t distanceUnten, int32_t distanceOben) {
-  float volume;
+  float volume = 0.0f;
   if (distanceUnten > 53) {
-    volume = 0;
+    volume = 0.0f;
   } else if (distanceUnten > 20) {
-    volume = (2.46 * 53) - (2.46 * distanceUnten);
+    volume = (2.46f * 53.0f) - (2.46f * (float)distanceUnten);
   } else if (distanceUnten <= 20 && distanceOben > 20) {
-    volume = 351 - (2.46 * (distanceOben - 20));
+    volume = 351.0f - (2.46f * (float)(distanceOben - 20));
   } else if (distanceUnten <= 20 && distanceOben <= 20) {
-    volume = 351;
+    volume = 351.0f;
   }
-  if ((distanceOben < 10 || distanceOben > 200) && volume > 150) {
-    volume = 150;
+  if ((distanceOben < 10 || distanceOben > 200) && volume > 150.0f) {
+    volume = 150.0f;
   }
   if (distanceUnten < 10 || distanceUnten > 100) {
-    volume = 400;
+    volume = 400.0f;
   }
-  return volume;
+  if (isnan(volume) || isinf(volume)) {
+    volume = 0.0f;
+  }
+  return (int32_t)volume;
 }
 
 void ultraschall() {
