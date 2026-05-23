@@ -8,7 +8,7 @@
 // 5) WLAN-Reconnect auf Variante A: kein ESP.restart() bei WLAN-Verlust,
 //    stattdessen reconnect mit Backoff, niemals während Pumpenlauf
 
-const char* SwVersion = "v83-" __DATE__ " " __TIME__;
+const char* SwVersion = "v84-" __DATE__ " " __TIME__;
 
 #define OTA 1
 #define MQTT 1
@@ -784,7 +784,10 @@ void scheduler() {
       rtcTraceAdd(5);
 
       WiFi.disconnect(false);
-      delay(50);
+      for (int i = 0; i < 5; i++) {
+        delay(10);
+        ESP.wdtFeed();
+      }
       WiFi.begin(ssid, password);
 
       if (wifiRetryIntervalMs < 10UL * 60UL * 1000UL) {
@@ -802,6 +805,7 @@ void scheduler() {
       Serial.println("[MQTT] Starte Verbindungsaufbau...");
       rtcTraceAdd(3);
       asyncClient.connect();
+      ESP.wdtFeed();
     }
   }
 #if ULTRASCHALL
@@ -893,6 +897,8 @@ void setup() {
   while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < 10000) {
     delay(500);
     Serial.print(".");
+    ESP.wdtFeed();
+    yield();
   }
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\n[WiFi] Verbunden!");
@@ -904,14 +910,20 @@ void setup() {
 #if MQTT
   digitalWrite(builtInLedPIN, HIGH);
   setupMQTT();
-  delay(1000);
+  for (int i = 0; i < 10; i++) {
+    delay(100);
+    ESP.wdtFeed();
+    yield();
+  }
   digitalWrite(builtInLedPIN, LOW);
 #endif
 
 #if OTA
   digitalWrite(builtInLedPIN, HIGH);
   if (MDNS.begin(espname)) {
-    Serial.println("[mDNS] Dienst gestartet als: " + String(espname) + ".local");
+    char mdnsBuf[96];
+    snprintf(mdnsBuf, sizeof(mdnsBuf), "[mDNS] Dienst gestartet als: %s.local", espname);
+    Serial.println(mdnsBuf);
   } else {
     Serial.println("[mDNS] Fehler beim Start.");
   }
@@ -1023,6 +1035,7 @@ void loop() {
     uint16_t ledState = (millis() / 100) % 2;
     digitalWrite(builtInLedPIN, ledState);
     digitalWrite(LedWasserhahnPIN, ledState);
+    loopLock = 0;
   } else {
     scheduler();
     ledAnsteuerung();
