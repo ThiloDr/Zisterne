@@ -8,7 +8,7 @@
 // 5) WLAN-Reconnect auf Variante A: kein ESP.restart() bei WLAN-Verlust,
 //    stattdessen reconnect mit Backoff, niemals während Pumpenlauf
 
-const char* SwVersion = "v82-" __DATE__ " " __TIME__;
+const char* SwVersion = "v83-" __DATE__ " " __TIME__;
 
 #define OTA 1
 #define MQTT 1
@@ -946,6 +946,7 @@ void setup() {
       snprintf(b, sizeof(b), "%u%%", pct);
       mqttDebug("ota/progress", b);
     }
+    ESP.wdtFeed();
   });
 
   ArduinoOTA.onEnd([]() {
@@ -963,7 +964,8 @@ void setup() {
       mqttDebug("ota/status", b);
     }
     Serial.println("[OTA] Starte neu...");
-    delay(200);
+    WiFi.setSleep(true);
+    delay(1000);
     ESP.restart();
   });
 
