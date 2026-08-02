@@ -1,5 +1,28 @@
 // ===== Regenwasser ESP8266 =====
 // PlatformIO-Migration: #include <Arduino.h> ist hier Pflicht (Arduino IDE macht das automatisch)
+// Änderungen v94:
+// 1) diag/boot: RTC-Trace-Codes zeigen jetzt where:+deltaMs statt nur where
+//    (Soft-Reset-Diagnose: zeitliche Auflösung der letzten Marken vor dem Reset,
+//    z.B. um Prellen am Magnetschalter von normalen Vorgängen zu unterscheiden)
+// Änderungen v93:
+// 1) US_QUIET_AFTER_PUMP_MS: Ultraschall-Sperre 3s nach Pumpen-Stopp (WDT-Reset-Prävention)
+// Änderungen v92:
+// 1) diag/boot: Reset-Grund + kompakter RTC-Trace als retained MQTT-Topic
+// 2) diag/exception: vollständiger ESP.getResetInfo() bei Exception-Reset (retained)
+// 3) diag/us_err: Ultraschall-Timeout-Zähler per MQTT
+// Änderungen v88:
+// 1) LWIP LOW_MEMORY → HIGHER_BANDWIDTH (stabilere TCP-Puffer)
+// 2) Toter Code entfernt: Ticker, lastSendTime, wifiDownSince
+// 3) Nachlauf-Timing fix: Ticks à 2s → Nachlauf_kurz=300=10min, Nachlauf_lang=1800=60min
+// 4) millis()-Overflow-Fix in Pumpenlogik (Zeile startTime_Pumpe)
+// 5) MQTT Keepalive 45s → 15s (schnellere Erkennung toter Verbindungen)
+// 6) Heap-Monitoring via MQTT diag/heap
+// Änderungen v87:
+// 1) OTA-Test (keine funktionalen Änderungen)
+// Änderungen v86:
+// 1) OTA-Fix: RTC-Trace von Offset 0 auf Offset 32 verschoben (eboot_command bei 0..31)
+// 2) rtcTraceAdd() aus onEnd entfernt (nach Update.end() darf Offset 0 nicht überschrieben werden)
+// 3) Slot-Anzeige-Bug in onMqttConnect korrigiert (0x1000 = Slot 0, nicht 0x0)
 // Änderungen v80:
 // 1) MQTT-Step-Bug gefixt (contiguous steps auch bei ULTRASCHALL=0 / MAX_DATA=1)
 // 2) Credentials auf Platzhalter umgestellt (bitte echte Credentials neu setzen/rotieren)
@@ -8,12 +31,12 @@
 // 5) WLAN-Reconnect auf Variante A: kein ESP.restart() bei WLAN-Verlust,
 //    stattdessen reconnect mit Backoff, niemals während Pumpenlauf
 
-const char* SwVersion = "v85-" __DATE__ " " __TIME__;
+const char* SwVersion = "v95-" __DATE__ " " __TIME__;
 
 #define OTA 1
 #define MQTT 1
 #define MAX_DATA 1
-#define ULTRASCHALL 0
+#define ULTRASCHALL 1
 #define SERIAL_DATA 0
 #define DEBUG 0
 #define DEBUG_MQTT 0
@@ -24,13 +47,13 @@ const char* SwVersion = "v85-" __DATE__ " " __TIME__;
 #define BASE_LOOP_MS       50
 #define EDGE_LOG_MIN_MS    80
 #define DEBOUNCE_MS        0
+#define US_QUIET_AFTER_PUMP_MS 3000
 
 #include <Arduino.h>
 #include <ArduinoOTA.h>
 #include <ESP8266mDNS.h>
 #include <ESP8266WiFi.h>
 #include <AsyncMqttClient.h>
-#include <Ticker.h>
 #include <SecretZugang.h>
 
 const char* mqttServer = "192.168.178.100";
@@ -45,8 +68,6 @@ const char* mqttUser = SECRET_MQTT_USER;
 const char* mqttPassword = SECRET_MQTT_PASS;
 
 AsyncMqttClient asyncClient;
-Ticker mqttReconnectTimer;
-Ticker wifiReconnectTimer;
 volatile uint16_t MQTT_verbunden = 0;
 
 // --- WLAN TX-Power Management ---
@@ -59,7 +80,7 @@ volatile uint16_t loopLock = 0;
 
 // --- Publish-Takt & Silent-Window ---
 const uint16_t PUB_INTERVAL_MS = 3000;
-const uint16_t SILENT_AFTER_EDGE_MS = 30000;
+const uint16_t SILENT_AFTER_EDGE_MS = 10000;
 
 // --- interner Zustandsautomat fürs gestaffelte Senden ---
 static uint8_t  mqtt_pubStep = 255;
@@ -73,9 +94,8 @@ const uint16_t LedWasserhahnPIN = D5;
 const uint16_t WasserhahnEinPIN = D6;
 const uint16_t PumpenansteuerungPIN = D7;
 
-uint32_t Nachlauf_kurz = 10UL * 60;
-uint32_t Nachlauf_lang = 60UL * 60;
-uint32_t lastSendTime = 0;
+uint32_t Nachlauf_kurz = 10UL * 60 / 2; // 300 Ticks à 2s = 600s = 10 min
+uint32_t Nachlauf_lang = 60UL * 60 / 2; // 1800 Ticks à 2s = 3600s = 60 min
 uint32_t startTime_Pumpe = 0;
 
 uint32_t adWert = 0;
@@ -102,6 +122,8 @@ uint32_t distanceUnten = 0;
 uint32_t distanceOben = 0;
 int32_t volumenUS = 0;
 int32_t volumenUSfil100 = 0;
+uint32_t g_usTimeouts = 0;
+uint32_t lastPumpOffMs = 0;
 
 // ===== DEBUG-/Timing-Metriken =====
 #if DEBUG || DEBUG_MQTT
@@ -130,13 +152,29 @@ struct RtcTrace {
 
 static const uint32_t RTC_MAGIC  = 0xABCDCAFE;
 static const uint32_t RTC_MMAGIC = 0xABCD4321;
+// eboot_command (ESP8266 bootloader OTA) belegt RTC-Memory Offset 0..31 (128 Bytes).
+// Unser Trace muss DAHINTER liegen, sonst wird der eboot-Command nach OTA zerstört.
+static const uint8_t  RTC_TRACE_OFFSET = 32;
+
+// RTC-Daily: Tageswerte überleben Soft-Reset, werden bei bewusstem Reset (Freigabe=99) gelöscht
+struct RtcDaily {
+  uint32_t magic;
+  int32_t  entnahme;
+  uint32_t durationMs;
+  uint32_t countPumpe;
+};
+static const uint8_t  RTC_DAILY_OFFSET = 82;
+static const uint32_t RTC_DAILY_MAGIC  = 0xDA117A6E;
+
+static char g_diagBoot[200] = "";
+static char g_diagException[192] = "";
 
 #define RTC_W_ONMQTTCONNECT_IN       10
 #define RTC_W_ONMQTTCONNECT_SUBDONE  11
 
 void rtcTraceAdd(uint8_t whereCode){
   RtcTrace t;
-  ESP.rtcUserMemoryRead(0,(uint32_t*)&t,sizeof(t));
+  ESP.rtcUserMemoryRead(RTC_TRACE_OFFSET,(uint32_t*)&t,sizeof(t));
   if (t.magic != RTC_MAGIC) { memset(&t,0,sizeof(t)); t.magic = RTC_MAGIC; }
 
   RtcMark m;
@@ -150,12 +188,38 @@ void rtcTraceAdd(uint8_t whereCode){
   t.idx = (t.idx + 1) & 0x0F;
   if (t.count < 16) t.count++;
 
-  ESP.rtcUserMemoryWrite(0,(uint32_t*)&t,sizeof(t));
+  ESP.rtcUserMemoryWrite(RTC_TRACE_OFFSET,(uint32_t*)&t,sizeof(t));
+}
+
+void rtcDailySave() {
+  RtcDaily d;
+  d.magic      = RTC_DAILY_MAGIC;
+  d.entnahme   = EntnahmeVolumen;
+  d.durationMs = duration_PumpeEin;
+  d.countPumpe = count_Pumpe;
+  ESP.rtcUserMemoryWrite(RTC_DAILY_OFFSET, (uint32_t*)&d, sizeof(d));
+}
+
+void rtcDailyLoad() {
+  RtcDaily d;
+  ESP.rtcUserMemoryRead(RTC_DAILY_OFFSET, (uint32_t*)&d, sizeof(d));
+  if (d.magic == RTC_DAILY_MAGIC) {
+    EntnahmeVolumen   = d.entnahme;
+    duration_PumpeEin = d.durationMs;
+    count_Pumpe       = d.countPumpe;
+    Serial.println("[RTC] Tageswerte wiederhergestellt.");
+  }
+}
+
+void rtcDailyClear() {
+  RtcDaily d;
+  memset(&d, 0, sizeof(d));
+  ESP.rtcUserMemoryWrite(RTC_DAILY_OFFSET, (uint32_t*)&d, sizeof(d));
 }
 
 void printRtcAfterBoot() {
   RtcTrace t;
-  ESP.rtcUserMemoryRead(0,(uint32_t*)&t,sizeof(t));
+  ESP.rtcUserMemoryRead(RTC_TRACE_OFFSET,(uint32_t*)&t,sizeof(t));
   if (t.magic != RTC_MAGIC || t.count == 0) {
     Serial.println("[RTC] kein Trace gefunden");
     return;
@@ -171,6 +235,52 @@ void printRtcAfterBoot() {
   }
 }
 
+void captureBootDiag() {
+  RtcTrace t;
+  ESP.rtcUserMemoryRead(RTC_TRACE_OFFSET, (uint32_t*)&t, sizeof(t));
+
+  // v94: rtcCodes enthält jetzt where:deltaMs je Marke (statt nur where),
+  // um Soft-Reset-Ursachen zeitlich auflösen zu können (z.B. Prellen vs. normaler Vorgang).
+  char rtcCodes[110] = "-";
+  uint32_t lastMs = 0;
+  uint16_t lastFlags = 0;
+
+  if (t.magic == RTC_MAGIC && t.count > 0) {
+    uint8_t n = t.count < 8 ? t.count : 8;
+    uint8_t start = (t.idx + 16 - t.count) & 0x0F;
+    uint8_t offset = t.count - n;
+    rtcCodes[0] = 0;
+    uint32_t prevMs = 0;
+    for (uint8_t i = 0; i < n; i++) {
+      uint8_t pos = (start + offset + i) & 0x0F;
+      if (i > 0) {
+        size_t len = strlen(rtcCodes);
+        if (len < sizeof(rtcCodes) - 2) { rtcCodes[len] = ','; rtcCodes[len+1] = 0; }
+      }
+      uint32_t curMs = t.items[pos].ms;
+      char tmp[16];
+      if (i == 0) {
+        snprintf(tmp, sizeof(tmp), "%u", t.items[pos].where);
+      } else {
+        snprintf(tmp, sizeof(tmp), "%u:+%lu", t.items[pos].where, (unsigned long)(curMs - prevMs));
+      }
+      strncat(rtcCodes, tmp, sizeof(rtcCodes) - strlen(rtcCodes) - 1);
+      prevMs = curMs;
+      lastMs = curMs;
+      lastFlags = t.items[pos].flags;
+    }
+  }
+
+  String reason = ESP.getResetReason();
+  snprintf(g_diagBoot, sizeof(g_diagBoot), "rst=%s ms=%lu fl=0x%X rtc=[%s]",
+           reason.c_str(), (unsigned long)lastMs, (unsigned)lastFlags, rtcCodes);
+
+  if (reason.indexOf("Exception") >= 0) {
+    String info = ESP.getResetInfo();
+    snprintf(g_diagException, sizeof(g_diagException), "%s", info.c_str());
+  }
+}
+
 // --- MQTT-Debug-Helfer ---
 static void mqttDebug(const char* subtopic, const char* msg) {
 #if MQTT
@@ -179,11 +289,6 @@ static void mqttDebug(const char* subtopic, const char* msg) {
   snprintf(topic, sizeof(topic), "%s/%s", espmqttname, subtopic);
   asyncClient.publish(topic, 0, false, msg);
 #endif
-}
-static void mqttDebug_u32(const char* subtopic, uint32_t v) {
-  char b[24];
-  ultoa(v, b, 10);
-  mqttDebug(subtopic, b);
 }
 
 // --- Soft-Hang-Detektor ---
@@ -294,7 +399,7 @@ void wasserhahnControl() {
   static bool wasHighLastTime = false;
   bool pumpeAktiv = (
     (WasserhahnAuf == HIGH && appFreigabe != 5 &&
-    (!wasHighLastTime || volumenAD >= 0 || now < startTime_Pumpe + 10000))
+    (!wasHighLastTime || volumenAD >= 0 || now - startTime_Pumpe < 10000UL))
     || appFreigabe == 1
   );
 
@@ -310,6 +415,7 @@ void wasserhahnControl() {
 #endif
       startVolumen = volumenAD;
       wasHighLastTime = true;
+      rtcDailySave();
     }
   } else {
     digitalWrite(PumpenansteuerungPIN, LOW);
@@ -326,6 +432,8 @@ void wasserhahnControl() {
         }
       }
 #endif
+      rtcDailySave();
+      lastPumpOffMs = now;
     }
     wasHighLastTime = false;
   }
@@ -377,16 +485,14 @@ void sendToSerial(int32_t wert, const char* Name, const char* Einheit, const int
 }
 
 void serialDatenSenden() {
-  if (!DEBUG && !SERIAL_DATA) {
-    if (pumpeAn) return;
-    if (millis() - mqtt_lastEdge < SILENT_AFTER_EDGE_MS) return;
-  }
+#if !DEBUG && !SERIAL_DATA
+  return;
+#endif
 
   Serial.println(" ");
   Serial.print("Reset-Grund: ");
   Serial.println(ESP.getResetReason());
-  Serial.print("Reset-Info: ");
-  Serial.println(ESP.getResetInfo());
+  Serial.printf("SW-Version: %s\n", SwVersion);
 
   sendToSerial(secCount, "Sec Count: ", " ", 0);
   sendToSerial(MQTT_verbunden, "MQTT Status verbunden: ", " ", 0);
@@ -394,6 +500,8 @@ void serialDatenSenden() {
   ESP.wdtFeed();
 
 #if DEBUG
+  Serial.print("Reset-Info: ");
+  Serial.println(ESP.getResetInfo());
   Serial.print("Free heap: ");
   Serial.println(ESP.getFreeHeap());
   Serial.print("WiFi Status: ");
@@ -450,8 +558,35 @@ void onMqttConnect(bool sessionPresent) {
   snprintf(topic2, sizeof(topic2), "%s/diag/sw", espmqttname);
   asyncClient.publish(topic2, 0, false, SwVersion);
 
+  uint32_t rom0 = system_get_userbin_addr();
+  char slotInfo[96];
+  // Slot 0 (User1) = 0x01000, Slot 1 (User2) = abhängig vom Layout (~0x81000).
+  // 0x00000 wäre der Bootloader – User-Code startet nie dort.
+  snprintf(slotInfo, sizeof(slotInfo), "SLOT %u (0x%08X)",
+           (rom0 < 0x80000 ? 0 : 1), rom0);
+  char topic3[64];
+  snprintf(topic3, sizeof(topic3), "%s/diag/ota_slot", espmqttname);
+  asyncClient.publish(topic3, 0, false, slotInfo);
+
+  char topic4[64];
+  snprintf(topic4, sizeof(topic4), "%s/diag/sketch_md5", espmqttname);
+  asyncClient.publish(topic4, 0, false, ESP.getSketchMD5().c_str());
+
+  char topic5[64];
+  snprintf(topic5, sizeof(topic5), "%s/diag/boot", espmqttname);
+  asyncClient.publish(topic5, 0, true, g_diagBoot);
+
+  if (g_diagException[0] != 0) {
+    char topic6[64];
+    snprintf(topic6, sizeof(topic6), "%s/diag/exception", espmqttname);
+    asyncClient.publish(topic6, 0, true, g_diagException);
+  }
+
 #if DEBUG_MQTT
   Serial.printf("[MQTT] → %s = %s (SW-Version)\n", topic2, SwVersion);
+  Serial.printf("[MQTT] → %s = %s (OTA slot)\n", topic3, slotInfo);
+  Serial.printf("[MQTT] → %s = %s (Sketch MD5)\n", topic4, ESP.getSketchMD5().c_str());
+  Serial.printf("[MQTT] → %s = %s (boot diag)\n", topic5, g_diagBoot);
 #endif
 }
 
@@ -480,7 +615,7 @@ void setupMQTT() {
   asyncClient.setServer(mqttServer, mqttPort);
   asyncClient.setCredentials(mqttUser, mqttPassword);
   asyncClient.setClientId(espmqttname);
-  asyncClient.setKeepAlive(45);
+  asyncClient.setKeepAlive(15);
   asyncClient.setCleanSession(true);
 }
 
@@ -559,12 +694,14 @@ enum MqttPubStep : uint8_t {
   MQTT_STEP_DIST_UNTEN,
   MQTT_STEP_DIST_OBEN,
   MQTT_STEP_VOL_US,
+  MQTT_STEP_US_ERR,
 #endif
 #if MAX_DATA
   MQTT_STEP_ENTNAHME,
   MQTT_STEP_PUMPE_COUNT,
   MQTT_STEP_PUMPE_DAUER,
 #endif
+  MQTT_STEP_HEAP,
   MQTT_STEP_DONE
 };
 
@@ -587,7 +724,7 @@ void mqttDatenSenden_tick() {
 
     case MQTT_STEP_VOL_AD:
       snprintf(topic, sizeof(topic), "%s/VolumenAD_Liter", espmqttname);
-      snprintf(msg, sizeof(msg), "%ld", volumenADfil100 / 100);
+      snprintf(msg, sizeof(msg), "%d", volumenADfil100 / 100);
       asyncClient.publish(topic, 0, false, msg);
       break;
 
@@ -606,7 +743,13 @@ void mqttDatenSenden_tick() {
 
     case MQTT_STEP_VOL_US:
       snprintf(topic, sizeof(topic), "%s/VolumenUS_Liter", espmqttname);
-      snprintf(msg, sizeof(msg), "%ld", volumenUSfil100 / 100);
+      snprintf(msg, sizeof(msg), "%d", volumenUSfil100 / 100);
+      asyncClient.publish(topic, 0, false, msg);
+      break;
+
+    case MQTT_STEP_US_ERR:
+      snprintf(topic, sizeof(topic), "%s/diag/us_err", espmqttname);
+      snprintf(msg, sizeof(msg), "%lu", (unsigned long)g_usTimeouts);
       asyncClient.publish(topic, 0, false, msg);
       break;
 #endif
@@ -614,7 +757,7 @@ void mqttDatenSenden_tick() {
 #if MAX_DATA
     case MQTT_STEP_ENTNAHME:
       snprintf(topic, sizeof(topic), "%s/Entnahme_Liter", espmqttname);
-      snprintf(msg, sizeof(msg), "%ld", EntnahmeVolumen);
+      snprintf(msg, sizeof(msg), "%d", EntnahmeVolumen);
       asyncClient.publish(topic, 0, false, msg);
       break;
 
@@ -630,6 +773,12 @@ void mqttDatenSenden_tick() {
       asyncClient.publish(topic, 0, false, msg);
       break;
 #endif
+
+    case MQTT_STEP_HEAP:
+      snprintf(topic, sizeof(topic), "%s/diag/heap", espmqttname);
+      snprintf(msg, sizeof(msg), "%u", ESP.getFreeHeap());
+      asyncClient.publish(topic, 0, false, msg);
+      break;
 
     case MQTT_STEP_DONE:
     default:
@@ -655,6 +804,7 @@ int32_t getDistance(int16_t triggerPin, int16_t echoPin) {
 
   uint32_t duration = pulseIn(echoPin, HIGH, 70000);
   ESP.wdtFeed();
+  if (duration == 0) g_usTimeouts++;
   int32_t distance_cm = duration * 0.034 / 2;
   return distance_cm;
 }
@@ -724,7 +874,6 @@ void scheduler() {
   static uint32_t lastMqttFLoop = 0;
   static uint32_t lastMqttSLoop = 0;
   static uint32_t lastUSloop = 0;
-  static uint32_t wifiDownSince = 0;
   static uint32_t wifiRetryIntervalMs = 60000UL;
 
   if (mqtt_flag_connected) { MQTT_verbunden = 1; mqtt_flag_connected = 0; }
@@ -733,12 +882,8 @@ void scheduler() {
   uint32_t now = millis();
   lastAliveMs = now;
 
-  // v80: WLAN-Ausfall erfassen + Backoff für Variante A (ohne Restart)
   if (WiFi.isConnected()) {
-    wifiDownSince = 0;
     wifiRetryIntervalMs = 60000UL;
-  } else if (wifiDownSince == 0) {
-    wifiDownSince = now;
   }
 
   if (!loopLock && (now - lastBaseLoop > BASE_LOOP_MS)) {
@@ -810,7 +955,8 @@ void scheduler() {
     }
   }
 #if ULTRASCHALL
-  else if (!loopLock && (now - lastUSloop > 10000)) {
+  else if (!loopLock && !pumpeAn && (now - lastPumpOffMs > US_QUIET_AFTER_PUMP_MS)
+           && (now - lastUSloop > 10000)) {
     loopLock=30;
     lastUSloop = now;
     ultraschall();
@@ -858,16 +1004,17 @@ extern "C" {
   #include "user_interface.h"
 }
 
+#if DEBUG
 void printOtaSlotInfo() {
   uint32_t rom0 = system_get_userbin_addr();
   Serial.printf("\n=== OTA SLOT INFO ===\n");
   Serial.printf("system_get_userbin_addr() = 0x%08X\n", rom0);
-  Serial.printf("Currently booting from: %s\n", (rom0 == 0x00000 ? "SLOT 0" : "SLOT 1"));
-
+  Serial.printf("Currently booting from: %s\n", (rom0 < 0x80000 ? "SLOT 0" : "SLOT 1"));
   Serial.printf("ESP.getSketchSize() = %u\n", ESP.getSketchSize());
   Serial.printf("ESP.getFreeSketchSpace() = %u\n", ESP.getFreeSketchSpace());
   Serial.printf("=====================\n\n");
 }
+#endif
 
 void setup() {
   delay(200);
@@ -888,6 +1035,8 @@ void setup() {
 
   Serial.begin(115200);
   printRtcAfterBoot();
+  captureBootDiag();
+  rtcDailyLoad();
 
   WiFi.begin(ssid, password);
 
@@ -964,21 +1113,28 @@ void setup() {
 
   ArduinoOTA.onEnd([]() {
     otaAktiv = false;
-    rtcTraceAdd(4);
+    // kein rtcTraceAdd hier: eboot_command liegt bei RTC-Offset 0, onEnd wird
+    // NACH Update.end() aufgerufen – jeder RTC-Write bei Offset 0 würde ihn zerstören.
+    // Mit RTC_TRACE_OFFSET=32 wäre es technisch sicher, aber unnötig kurz vor restart().
     bool hasErr = Update.hasError();
     bool fin    = Update.isFinished();
     String md5  = Update.md5String();
     Serial.printf("[OTA] Ende. hasError=%d isFinished=%d md5=%s size=%u\n",
                   hasErr, fin, md5.c_str(), Update.size());
-    if (!hasErr && fin) mqttDebug("ota/status", "end-ok");
-    else {
+    if (!hasErr && fin) {
+      mqttDebug("ota/status", "end-ok");
+      mqttDebug("ota/md5", md5.c_str());
+    } else {
       char b[48];
       snprintf(b, sizeof(b), "end-bad err=%d fin=%d", (int)hasErr, (int)fin);
       mqttDebug("ota/status", b);
     }
     Serial.println("[OTA] Starte neu...");
     WiFi.setSleep(true);
-    delay(1000);
+    for (int i = 0; i < 20; i++) {
+      ESP.wdtFeed();
+      delay(100);
+    }
     ESP.restart();
   });
 
@@ -994,18 +1150,15 @@ void setup() {
   ArduinoOTA.begin();
   Serial.println("[OTA] Initialisierung abgeschlossen");
   digitalWrite(builtInLedPIN, LOW);
-
-  Serial.printf("Flash real=%u, ide=%u\n", ESP.getFlashChipRealSize(), ESP.getFlashChipSize());
-  Serial.printf("Sketch size=%u, Free OTA space=%u\n", ESP.getSketchSize(), ESP.getFreeSketchSpace());
 #endif
 
-  Serial.println(" ");
+  Serial.printf("SW-Version: %s\n", SwVersion);
+#if DEBUG
   Serial.printf("Flash real=%u, ide=%u\n", ESP.getFlashChipRealSize(), ESP.getFlashChipSize());
   Serial.printf("Sketch size=%u, Free OTA space=%u\n", ESP.getSketchSize(), ESP.getFreeSketchSpace());
   Serial.printf("Sketch MD5=%s\n", ESP.getSketchMD5().c_str());
-  Serial.printf("SW-Version: %s\n", SwVersion);
-
   printOtaSlotInfo();
+#endif
 
   Serial.println("Setup abgeschlossen");
   Serial.println(" ");
@@ -1018,18 +1171,16 @@ void loop() {
 #endif
 
 #if OTA
-  if (secCount < 900 || otaAktiv) {
-    ArduinoOTA.handle();
+  ArduinoOTA.handle();
 #if DEBUG_MQTT
-    uint32_t otaDuration = micros() - loopStart;
-    if (otaDuration > criticalOTATime && secCount > 5) {
-      criticalOTATime = otaDuration;
-      char topic[64];
-      snprintf(topic, sizeof(topic), "%s/kritischeOTAZeit", espmqttname);
-      sendMQTT(criticalOTATime, topic, 0);
-    }
-#endif
+  uint32_t otaDuration = micros() - loopStart;
+  if (otaDuration > criticalOTATime && secCount > 5) {
+    criticalOTATime = otaDuration;
+    char topic[64];
+    snprintf(topic, sizeof(topic), "%s/kritischeOTAZeit", espmqttname);
+    sendMQTT(criticalOTATime, topic, 0);
   }
+#endif
 #endif
 
   if (otaAktiv) {
@@ -1044,6 +1195,7 @@ void loop() {
 
   if (appFreigabe == 99) {
     Serial.println("Reset-Signal empfangen. Führe Neustart durch...");
+    rtcDailyClear();
     delay(100);
     ESP.restart();
   }
